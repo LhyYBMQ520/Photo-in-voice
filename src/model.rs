@@ -4,6 +4,9 @@ use std::{
     io::{Read, Write},
     path::PathBuf,
 };
+// Eight packed words carry 64 bins, also grouped for the small record icon.
+pub type Spectrum = [[u8; 8]; 8];
+pub const EMPTY_SPECTRUM: Spectrum = [[0; 8]; 8];
 pub const MB: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Meta {
@@ -74,6 +77,10 @@ impl Meta {
 pub struct Settings {
     pub theme: usize,
     pub fast_gpu: bool,
+    pub standard_fps: bool,
+    pub motion: usize,
+    pub simple_line: bool,
+    pub hide_wave: bool,
     pub mode: usize,
     pub threads: usize,
     pub meta: Meta,
@@ -83,9 +90,19 @@ pub struct Settings {
     pub prefer_disk: bool,
 }
 impl Settings {
+    pub fn fps(&self) -> u32 {
+        if self.fast_gpu {
+            120
+        } else if self.standard_fps {
+            60
+        } else {
+            30
+        }
+    }
     pub fn check(&self) -> Result<()> {
         ensure!(
             self.mode < 3
+                && self.motion < 3
                 && self.theme < 3
                 && self.threads <= 8
                 && [0, 128, 256, 512, 1024, 2048].contains(&self.budget),
@@ -149,6 +166,12 @@ pub struct Request {
 }
 #[derive(Serialize, Deserialize, Default)]
 pub struct Update {
+    #[serde(default)]
+    pub bands: Spectrum,
+    #[serde(default)]
+    pub pressure: bool,
+    #[serde(skip)]
+    pub picture_done: usize,
     pub meta: Option<Meta>,
     pub done: usize,
     pub note: String,
@@ -187,6 +210,9 @@ impl Update {
                 size == 0 || size == w * h || size == w * h * 4,
                 "预览尺寸异常"
             );
+        }
+        if size > 0 {
+            u.picture_done = u.done;
         }
         u.pixels.resize(size, 0);
         r.read_exact(&mut u.pixels)?;

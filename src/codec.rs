@@ -68,6 +68,29 @@ fn preview(m: Meta, i: usize, note: &str, p: &[u8]) -> Result<()> {
     }
     .send(p)
 }
+// A gray value maps linearly to a tone (or the decoded FFT peak).
+fn distribution(pixels: &[u8]) -> Spectrum {
+    let mut bins = [0usize; 64];
+    for &v in pixels {
+        bins[v as usize / 4] += 1;
+    }
+    let peak = bins.iter().copied().max().unwrap_or(0).max(1) as f32;
+    std::array::from_fn(|group| {
+        std::array::from_fn(|i| (255. * (bins[group * 8 + i] as f32 / peak).sqrt()) as u8)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn tones_cover_all_bins() {
+    assert_eq!(distribution(&[]), EMPTY_SPECTRUM);
+    for v in 0..=255u8 {
+        let bands = distribution(&[v]);
+        assert_eq!(bands.as_flattened()[v as usize / 4], 255);
+        assert_eq!(bands.as_flattened().iter().filter(|&&x| x != 0).count(), 1);
+    }
+}
+
 fn wave(m: Meta) -> Vec<Vec<i32>> {
     (0..256)
         .map(|v| {
@@ -129,8 +152,15 @@ fn encode(
 
         frame += pixels.len().div_ceil(step);
         done += pixels.len();
-        if last.elapsed().as_millis() >= 100 || done == m.count() {
-            preview(m, done, "", &[])?;
+        if last.elapsed() >= Duration::from_secs_f64(1. / req.settings.fps().min(60) as f64)
+            || done == m.count()
+        {
+            Update {
+                meta: Some(m),
+                done,
+                ..Default::default()
+            }
+            .send(&[])?;
             last = Instant::now();
         }
         Ok(())
@@ -198,7 +228,7 @@ fn decode(
     let mut player = None;
     let mut note = "";
     if sync || (!silent && !settings.mute) {
-        match Player::open(path, m.rate, c.clone()) {
+        match Player::open(path, m, !settings.hide_wave, c.clone()) {
             Ok(p) => player = Some(p),
             Err(e) if sync => return Err(e),
             Err(_) => note = "无法播放，继续快速还原",
@@ -213,7 +243,15 @@ fn decode(
     ensure!(first <= last, "频段无效");
     let mut done = 0;
     let mut tick = Instant::now();
-    let interval = Duration::from_secs_f64(1. / if settings.fast_gpu { 120. } else { 30. });
+    let interval = Duration::from_secs_f64(
+        1. / if silent {
+            10.
+        } else {
+            settings.fps().min(60) as f64
+        },
+    );
+    let mut image_tick = Instant::now();
+    let image_interval = Duration::from_secs_f64(1. / (settings.fps() / 2).min(30) as f64);
     let block_len = plan.batch() * 64;
     let mut buffer = Vec::with_capacity(block_len * m.spp);
     while done < m.count() {
@@ -276,7 +314,28 @@ fn decode(
             sink(&block[done - base..until - base])?;
             done = until;
             if tick.elapsed() >= interval || done == m.count() {
-                preview(m, done, note, if silent { &[] } else { &thumb })?;
+                let picture =
+                    !silent && (image_tick.elapsed() >= image_interval || done == m.count());
+                let bands = if silent || settings.hide_wave {
+                    EMPTY_SPECTRUM
+                } else if let Some(p) = &player {
+                    p.bands()
+                } else {
+                    distribution(&block)
+                };
+                Update {
+                    meta: Some(m),
+                    done,
+                    bands,
+                    note: note.into(),
+                    ..Default::default()
+                }
+                .send(if picture {
+                    image_tick = Instant::now();
+                    &thumb
+                } else {
+                    &[]
+                })?;
                 tick = Instant::now();
             }
         }
@@ -376,12 +435,24 @@ pub fn run(req: Request, c: Arc<Control>, plan: Plan) -> Result<()> {
     c.check()?;
     temp.persist_noclobber(dest)?;
     if let Some(p) = player {
+        let tick = if req.settings.hide_wave {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs_f64(1. / req.settings.fps().min(60) as f64)
+        };
         while p.position.load(Relaxed) < m.samples() && !p.failed.load(Relaxed) {
             if c.check().is_err() {
                 break;
             }
-            preview(m, m.count(), "已保存 · 正在播放", &[])?;
-            thread::sleep(Duration::from_millis(100));
+            Update {
+                meta: Some(m),
+                done: m.count(),
+                bands: p.bands(),
+                note: "已保存 · 正在播放".into(),
+                ..Default::default()
+            }
+            .send(&[])?;
+            thread::sleep(tick);
         }
     }
     preview(m, m.count(), "已保存", &[])?;

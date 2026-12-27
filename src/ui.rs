@@ -1,10 +1,14 @@
+mod motion;
+mod visuals;
 use crate::{model::*, portable, worker::Task as Job};
 use gpui::{prelude::*, *};
+use motion::{Motion, blend};
 use std::{
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
+use visuals::*;
 
 #[derive(Clone, Copy)]
 struct Colors {
@@ -47,6 +51,44 @@ impl Colors {
 fn row() -> Div {
     div().flex().flex_row().items_center()
 }
+fn gear(progress: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let scale = 1. + 0.1 * progress;
+            let rotation = 30_f32.to_radians() * progress;
+            let polar = |angle: f32, radius: f32| {
+                let (sin, cos) = (angle + rotation).sin_cos();
+                center + point(px(cos * radius * scale), px(sin * radius * scale))
+            };
+            let mut path = PathBuilder::stroke(px(1.5 * scale));
+            let step = std::f32::consts::TAU / 8.;
+            path.move_to(polar(-step / 2., 7.));
+            for tooth in 0..8 {
+                let at = |offset, radius| polar(step * tooth as f32 + offset, radius);
+                path.line_to(at(-0.26, 7.));
+                path.line_to(at(-0.17, 8.8));
+                path.curve_to(at(-0.1, 9.3), at(-0.16, 9.3));
+                path.line_to(at(0.1, 9.3));
+                path.curve_to(at(0.17, 8.8), at(0.16, 9.3));
+                path.line_to(at(0.26, 7.));
+                path.line_to(at(step / 2., 7.));
+            }
+            path.close();
+            let radius = point(px(3. * scale), px(3. * scale));
+            path.move_to(polar(0., 3.));
+            path.arc_to(radius, px(0.), false, true, polar(std::f32::consts::PI, 3.));
+            path.arc_to(radius, px(0.), false, true, polar(0., 3.));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, window.text_style().color);
+            }
+        },
+    )
+    .size(px(24.))
+}
+
 fn window_glyph(area: WindowControlArea, maximized: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -107,15 +149,6 @@ fn window_glyph(area: WindowControlArea, maximized: bool) -> impl IntoElement {
 fn col() -> Div {
     div().flex().flex_col()
 }
-fn mark(p: Colors) -> Div {
-    row().gap(px(3.)).children([6, 14, 22, 11, 17, 7].map(|h| {
-        div()
-            .rounded_full()
-            .w(px(3.))
-            .h(px(h as f32))
-            .bg(rgb(p.accent))
-    }))
-}
 fn name(path: &Option<PathBuf>) -> String {
     path.as_ref()
         .and_then(|v| v.file_name())
@@ -125,12 +158,47 @@ fn name(path: &Option<PathBuf>) -> String {
 fn next(v: &mut usize, opts: &[usize]) {
     *v = opts[(opts.iter().position(|i| i == v).unwrap_or(0) + 1) % opts.len()];
 }
+const TAB_WIDTH: f32 = 90.;
+struct TabDrag {
+    start: Pixels,
+    origin: f32,
+    clicked_decode: bool,
+    moved: bool,
+}
+impl TabDrag {
+    fn position(&mut self, x: Pixels) -> f32 {
+        let dx = f32::from(x - self.start);
+        self.moved |= dx.abs() >= 4.;
+        if self.moved {
+            (self.origin + dx / TAB_WIDTH).clamp(0., 1.)
+        } else {
+            self.origin
+        }
+    }
+    fn release(mut self, x: Pixels) -> bool {
+        let position = self.position(x);
+        if self.moved {
+            position >= 0.5
+        } else {
+            self.clicked_decode
+        }
+    }
+}
+enum FileDialog {
+    Open,
+    Save,
+}
+
 pub struct Studio {
     title_icon: Arc<Image>,
     cfg: Settings,
+    writer: Arc<portable::Writer>,
+    saving: bool,
     settings_unsaved: bool,
+    dialog_open: bool,
     decode: bool,
     settings: bool,
+    fx: Motion,
     advanced: bool,
     gray: bool,
     input: Option<PathBuf>,
@@ -149,10 +217,56 @@ pub struct Studio {
     image: Option<Arc<RenderImage>>,
     zoom: f32,
     pan: Point<Pixels>,
+    tab_drag: Option<TabDrag>,
     drag: Option<Point<Pixels>>,
     focus: FocusHandle,
 }
+impl Drop for Studio {
+    fn drop(&mut self) {
+        if self.saving
+            && let Ok(dir) = portable::directory()
+        {
+            let _ = self.writer.flush(&dir);
+        }
+    }
+}
 impl Studio {
+    fn save_settings(&mut self, data: Vec<u8>, cx: &mut Context<Self>) {
+        let Ok(dir) = portable::directory() else {
+            self.settings_unsaved = true;
+            return;
+        };
+        self.writer.queue(data);
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        let writer = self.writer.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let worker = writer.clone();
+                let dir = dir.clone();
+                let failed = cx
+                    .background_executor()
+                    .spawn(async move { worker.flush(&dir).is_err() })
+                    .await;
+                let again = this
+                    .update(cx, |s, cx| {
+                        s.saving = writer.pending();
+                        if s.settings_unsaved != failed {
+                            s.settings_unsaved = failed;
+                            cx.notify();
+                        }
+                        s.saving
+                    })
+                    .unwrap_or(false);
+                if !again {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
     pub fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = portable::directory()
             .map(|dir| portable::load(&dir))
@@ -167,9 +281,13 @@ impl Studio {
                 include_bytes!("../assets/title-record.png").to_vec(),
             )),
             cfg,
+            writer: Arc::default(),
+            saving: false,
             settings_unsaved: false,
+            dialog_open: false,
             decode: false,
             settings: false,
+            fx: Motion::default(),
             advanced: false,
             gray: false,
             input: None,
@@ -188,6 +306,7 @@ impl Studio {
             image: None,
             zoom: 1.,
             pan: Point::default(),
+            tab_drag: None,
             drag: None,
             focus,
         }
@@ -204,13 +323,61 @@ impl Studio {
             let _ = w.drop_image(old);
         }
         self.reset_view();
+        self.fx.reset_job();
+        self.input = None;
+        self.output = None;
+        self.drag = None;
         self.meta = None;
         self.done = 0;
         self.error = false;
         self.status = "就绪".into();
     }
+    // Never enter the Windows modal message loop inside a GPUI event handler.
+    fn show_file_dialog(&mut self, kind: FileDialog, w: &mut Window, cx: &mut Context<Self>) {
+        let save = matches!(kind, FileDialog::Save);
+        self.dialog_open = true;
+        self.fx.pressed = None;
+        self.fx.over = None;
+        self.fx.holding = None;
+        self.tab_drag = None;
+        self.drag = None;
+        let ext = if self.decode { "png" } else { "flac" };
+        let suggested = name(&self.output);
+        let dialog = rfd::AsyncFileDialog::new().set_parent(w);
+        cx.spawn_in(w, async move |this, cx| {
+            let selected = if save {
+                dialog
+                    .set_file_name(suggested)
+                    .add_filter(ext, &[ext])
+                    .save_file()
+                    .await
+            } else {
+                dialog
+                    .add_filter("图片和音频", &["png", "jpg", "jpeg", "webp", "bmp", "flac"])
+                    .pick_file()
+                    .await
+            };
+            let _ = cx.update(|w, cx| {
+                this.update(cx, |s, cx| {
+                    s.dialog_open = false;
+                    s.fx.restart_frames();
+                    s.focus.focus(w, cx);
+                    if let Some(file) = selected {
+                        if save {
+                            s.output = Some(file.path().with_extension(ext));
+                        } else {
+                            s.choose(file.path().to_owned(), w, cx);
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
     fn choose(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.dialog_open || self.job.is_some() {
             return;
         }
         self.clear(w);
@@ -236,6 +403,9 @@ impl Studio {
         if self.job.is_some() {
             return;
         }
+        self.fx.reset_job();
+        self.fx.over = None;
+        self.fx.pressed = None;
         self.probing = probe;
         self.paused = false;
         self.done = 0;
@@ -262,18 +432,41 @@ impl Studio {
             settings: self.cfg.clone(),
             volume: self.volume,
         }));
-        if self.cfg.fast_gpu && self.decode && !probe && self.cfg.mode != 2 {
-            cx.on_next_frame(w, Self::frame);
-            cx.notify();
-            return;
-        }
+        // High refresh consumes the latest slot in the frame callback. The timer
+        // still collects completion when frames stop (minimized, paused, etc.).
+        let latest = Arc::downgrade(&self.job.as_ref().unwrap().latest);
+        let delay = Duration::from_secs_f64(
+            1. / if self.decode && self.cfg.mode == 2 {
+                10.
+            } else if self.cfg.fps() == 120 && !self.fx.reduced {
+                15.
+            } else {
+                self.cfg.fps().min(60) as f64
+            },
+        );
         cx.spawn_in(w, async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
+                cx.background_executor().timer(delay).await;
                 if !cx
-                    .update(|w, cx| this.update(cx, |s, cx| s.poll(w, cx)).unwrap_or(false))
+                    .update(|w, cx| {
+                        this.update(cx, |s, cx| {
+                            // A frame may already have finished this job and started another.
+                            if !s
+                                .job
+                                .as_ref()
+                                .is_some_and(|job| latest.ptr_eq(&Arc::downgrade(&job.latest)))
+                            {
+                                return false;
+                            }
+                            // Only skip polling when the native frame callback itself
+                            // has read the slot recently. Mouse-driven renders don't count.
+                            if s.fx.frame_poll_recent(Instant::now()) {
+                                return true;
+                            }
+                            s.poll(w, cx, true)
+                        })
+                        .unwrap_or(false)
+                    })
                     .unwrap_or(false)
                 {
                     break;
@@ -283,18 +476,36 @@ impl Studio {
         .detach();
         cx.notify();
     }
-    fn frame(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.poll(w, cx) {
-            cx.on_next_frame(w, Self::frame);
-        }
-    }
-    fn poll(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn poll(&mut self, w: &mut Window, cx: &mut Context<Self>, wake: bool) -> bool {
         let Some(job) = &self.job else { return false };
-        let update = job.latest.lock().unwrap().take();
+        let update = {
+            let mut latest = job.latest.lock().unwrap();
+            if !w.is_visible() && !latest.as_ref().is_some_and(|u| u.end) {
+                return true;
+            }
+            latest.take()
+        };
         let Some(u) = update else { return true };
+        let now = Instant::now();
+        self.fx.pressure = u.pressure;
+        self.fx.bands = u.bands;
+        if u.end {
+            if !self.probing {
+                self.fx.finished = Some(now);
+            }
+        }
         if let Some(m) = u.meta {
+            if !self.probing {
+                let frozen = self.paused || u.pressure;
+                self.fx
+                    .progress
+                    .set(u.done as f32 / m.count() as f32, now, frozen);
+                self.fx
+                    .reveal
+                    .set(u.picture_done as f32 / m.count() as f32, now, frozen);
+            }
             self.meta = Some(m);
-            self.done = u.done;
+            self.done = self.done.max(u.done);
             let (tw, th) = m.thumb();
             let make = |bytes| {
                 Arc::new(RenderImage::new([image::Frame::new(
@@ -336,20 +547,35 @@ impl Studio {
         };
         if u.end {
             self.job = None;
+            self.fx.pressure = false;
             self.plan = None;
             self.paused = false;
             self.probing = false;
         }
-        cx.notify();
+
+        if wake {
+            cx.notify();
+        }
         !u.end
     }
-    fn action(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+    fn action(&mut self, key: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open {
+            return;
+        }
         let busy = self.job.is_some();
+        let old = self.cfg.clone();
         let prev = serde_json::to_vec(&self.cfg).unwrap();
         match key {
             "theme" => self.cfg.theme = (self.cfg.theme + 1) % 3,
             "settings" => self.settings = !self.settings,
-            "gpu" if !busy => self.cfg.fast_gpu = !self.cfg.fast_gpu,
+            "gpu" if !busy => {
+                let fps = self.cfg.fps();
+                self.cfg.standard_fps = fps == 30;
+                self.cfg.fast_gpu = fps == 60;
+            }
+            "effects" => self.cfg.motion = (self.cfg.motion + 1) % 3,
+            "style" => self.cfg.simple_line = !self.cfg.simple_line,
+            "wave" if !busy => self.cfg.hide_wave = !self.cfg.hide_wave,
             "budget" if !busy => next(&mut self.cfg.budget, &[0, 128, 256, 512, 1024, 2048]),
             "cache" if !busy => self.cfg.prefer_disk = !self.cfg.prefer_disk,
             "line" => self.cfg.hide_line = !self.cfg.hide_line,
@@ -358,27 +584,15 @@ impl Studio {
                 if self.decode != (key == "decode") {
                     self.clear(w);
                     self.decode = !self.decode;
-                    self.input = None;
-                    self.output = None;
                 }
             }
-            "open" | "browse" if !busy => {
-                let dlg = rfd::FileDialog::new()
-                    .add_filter("图片和音频", &["png", "jpg", "jpeg", "webp", "bmp", "flac"]);
-                if let Some(path) = dlg.pick_file() {
-                    self.choose(path, w, cx);
-                }
+            "clear-image" if !busy && !self.decode => {
+                self.clear(w);
+                self.gray = false;
+                self.settings = false;
             }
-            "output" if !busy => {
-                let ext = if self.decode { "png" } else { "flac" };
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name(name(&self.output))
-                    .add_filter(ext, &[ext])
-                    .save_file()
-                {
-                    self.output = Some(p.with_extension(ext));
-                }
-            }
+            "open" | "browse" if !busy => self.show_file_dialog(FileDialog::Open, w, cx),
+            "output" if !busy => self.show_file_dialog(FileDialog::Save, w, cx),
             "run" if !busy => {
                 if self.meta.is_some() {
                     self.launch(false, w, cx)
@@ -412,11 +626,14 @@ impl Studio {
                 }
             }
             "quieter" | "louder" => {
+                let before = self.volume;
                 self.volume = if key == "louder" {
                     (self.volume + 5).min(100)
                 } else {
                     self.volume.saturating_sub(5)
                 };
+                self.fx.volume = Some(Instant::now());
+                self.fx.boundary = self.volume == before;
                 if let Some(j) = &self.job {
                     let _ = j.sender.send(self.volume);
                 }
@@ -441,11 +658,40 @@ impl Studio {
         }
         let data = serde_json::to_vec(&self.cfg).unwrap();
         if data != prev {
-            self.settings_unsaved = portable::directory()
-                .and_then(|dir| portable::save(&dir, &data))
-                .is_err();
+            let now = Instant::now();
+            self.fx.changed = Some(now);
+            if old.meta.rows != self.cfg.meta.rows && self.input.is_none() {
+                self.fx.sweep = Some(now);
+            }
+            self.fx.flash.clear();
+            for (id, changed) in [
+                ("budget", old.budget != self.cfg.budget),
+                ("cache", old.prefer_disk != self.cfg.prefer_disk),
+                ("threads", old.threads != self.cfg.threads),
+                ("gpu", old.fps() != self.cfg.fps()),
+                ("effects", old.motion != self.cfg.motion),
+                ("theme", old.theme != self.cfg.theme),
+                ("style", old.simple_line != self.cfg.simple_line),
+                ("line", old.hide_line != self.cfg.hide_line),
+                ("wave", old.hide_wave != self.cfg.hide_wave),
+            ] {
+                if changed {
+                    self.fx.flash.push(id);
+                }
+            }
+            if key != "reset" {
+                self.fx.flash.push(key);
+            }
+            self.save_settings(data, cx);
         }
         cx.notify();
+    }
+
+    fn release_tab(&mut self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = self.tab_drag.take() {
+            let decode = drag.release(e.position.x);
+            self.action(if decode { "decode" } else { "encode" }, w, cx);
+        }
     }
 
     fn button(
@@ -456,7 +702,37 @@ impl Studio {
         p: Colors,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let primary = key == "run";
+        let primary = matches!(key, "run" | "browse");
+        let tab = matches!(key, "encode" | "decode");
+        let hold = matches!(key, "quieter" | "louder");
+        let lift = if self.fx.primary == Some(key) {
+            self.fx.lift.position
+        } else {
+            0.
+        };
+        let press = if self.fx.primary == Some(key) {
+            self.fx.press.position
+        } else {
+            0.
+        };
+        let flash = if self.fx.flash.contains(&key) {
+            1. - self.fx.age(self.fx.changed, 0.35)
+        } else {
+            0.
+        };
+        let base = if primary {
+            blend(
+                blend(p.button, 0xffc771, self.fx.action.position),
+                0xffd280,
+                lift,
+            )
+        } else if key == "cancel" {
+            blend(p.bg, 0xd14c3d, self.fx.phase.position)
+        } else if selected {
+            p.tint
+        } else {
+            p.bg
+        };
         let disabled = self.job.is_some()
             && matches!(
                 key,
@@ -471,6 +747,7 @@ impl Studio {
                     | "high"
                     | "spp"
                     | "fft"
+                    | "wave"
                     | "gpu"
                     | "budget"
                     | "cache"
@@ -480,20 +757,25 @@ impl Studio {
             );
         row()
             .id(key)
-            .h(px(if primary { 42. } else { 32. }))
+            .h(px(if primary { 42. - 1.3 * press } else { 32. }))
+            .flex_shrink_0()
             .px_3()
             .justify_center()
-            .rounded(px(7.))
+            .rounded(px(if tab { 16. } else { 7. }))
             .whitespace_nowrap()
-            .bg(rgb(if primary {
-                p.button
-            } else if selected {
-                p.tint
-            } else {
-                p.bg
-            }))
+            .when(tab, |d| d.w(px(TAB_WIDTH)))
+            .when(!tab, |d| d.bg(rgb(blend(base, 0xf5bb50, flash * 0.55))))
+            .when(primary, |d| {
+                d.relative()
+                    .top(px(-1.5 * lift))
+                    .mx(px(3.8 * press))
+                    .text_size(px(14. - 0.42 * press))
+                    .when(lift > 0.2, |d| d.shadow_sm())
+            })
             .text_color(rgb(if primary {
                 0x30220e
+            } else if key == "cancel" {
+                0xffffff
             } else if selected {
                 p.accent
             } else {
@@ -503,12 +785,81 @@ impl Studio {
             .when(disabled, |d| d.opacity(0.45))
             .when(!disabled, |d| {
                 d.cursor_pointer()
-                    .hover(move |d| d.bg(rgb(if primary { 0xffcf80 } else { p.edge })))
-                    .on_click(cx.listener(move |s, _, w, cx| s.action(key, w, cx)))
+                    .when(!tab && !primary && key != "cancel" && flash <= 0., |d| {
+                        d.hover(move |d| d.bg(rgb(p.edge)))
+                    })
+                    .when(primary, |d| {
+                        d.on_hover(cx.listener(move |s, over: &bool, _, cx| {
+                            if *over {
+                                s.fx.primary = Some(key);
+                                s.fx.over = Some(key);
+                            } else if s.fx.over == Some(key) {
+                                s.fx.over = None;
+                            }
+                            cx.notify();
+                        }))
+                    })
+                    .when(primary || hold, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, w, cx| {
+                                if hold {
+                                    s.action(key, w, cx);
+                                    s.fx.holding =
+                                        Some((key, Instant::now() + Duration::from_millis(400)));
+                                } else {
+                                    s.fx.primary = Some(key);
+                                    s.fx.pressed = Some(key);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| {
+                                s.fx.holding = None;
+                                s.fx.pressed = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| {
+                                s.fx.holding = None;
+                                s.fx.pressed = None;
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .when(tab, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                s.tab_drag = Some(TabDrag {
+                                    start: e.position.x,
+                                    origin: s.fx.pill.position.clamp(0., 1.),
+                                    clicked_decode: key == "decode",
+                                    moved: false,
+                                });
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .when(!hold && !tab, |d| {
+                        d.on_click(cx.listener(move |s, _, w, cx| s.action(key, w, cx)))
+                    })
+            })
+            .when(key == "run" || key == "cancel", |d| {
+                d.gap_2().child(action_icon(
+                    self.fx.action.position,
+                    key == "cancel",
+                    self.fx.phase.position,
+                ))
             })
             .child(label.into())
     }
     fn title(&self, p: Colors, w: &Window, cx: &Context<Self>) -> Div {
+        let progress = self.fx.gear.position;
         let mut bar = row()
             .h(px(50.))
             .flex_shrink_0()
@@ -531,18 +882,30 @@ impl Studio {
                     ),
             )
             .child(
-                self.button(
-                    "settings",
-                    if self.settings {
-                        "返回工作区"
-                    } else {
-                        "设置"
-                    },
-                    self.settings,
-                    p,
-                    cx,
-                )
-                .mr_3(),
+                row()
+                    .id("settings")
+                    .size(px(34.))
+                    .flex_shrink_0()
+                    .mr_3()
+                    .rounded_full()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(rgb(blend(
+                        p.bg,
+                        p.tint,
+                        progress.max(self.fx.drawer.position),
+                    )))
+                    .text_color(rgb(blend(
+                        p.text,
+                        p.accent,
+                        progress.max(self.fx.drawer.position),
+                    )))
+                    .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
+                        s.fx.gear_over = *hovered;
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(|s, _, w, cx| s.action("settings", w, cx)))
+                    .child(gear(progress)),
             );
         for (id, area) in [
             ("min", WindowControlArea::Min),
@@ -574,13 +937,14 @@ impl Studio {
         }
         bar
     }
-    fn panel(&self, p: Colors, m: Meta, cx: &Context<Self>) -> Div {
+    fn options(&self, p: Colors, m: Meta, cx: &Context<Self>, settings: bool, decode: bool) -> Div {
         let plan = self.plan.unwrap_or_else(|| {
             Plan::new(&self.cfg, crate::worker::available().unwrap_or_default())
         });
         let btn = |k, v: String| self.button(k, v, false, p, cx);
         let line = |label: &'static str, value: Stateful<Div>| {
             row()
+                .flex_shrink_0()
                 .justify_between()
                 .child(div().text_color(rgb(p.muted)).child(label))
                 .child(value)
@@ -595,28 +959,28 @@ impl Studio {
         };
         let divider = || div().my_2().h(px(1.)).w_full().bg(rgb(p.edge));
         let mut body = col().gap_2().p_5();
-        if self.settings {
+        if settings {
+            let hint = "仅在绘制时刷新。高刷模式会增加显卡负载，实际帧率取决于显示器和设备性能。";
             body = body
                 .child(heading("外观与性能"))
                 .child(line(
                     "界面主题",
                     btn("theme", ["跟随系统", "浅色", "深色"][self.cfg.theme].into()),
                 ))
+                .child(line("动画帧率", btn("gpu", format!("{} FPS", self.cfg.fps()))))
                 .child(line(
-                    "GPU 预览",
-                    btn(
-                        "gpu",
-                        if self.cfg.fast_gpu {
-                            "高刷 · 120 FPS"
-                        } else {
-                            "节能 · 30 FPS"
-                        }
-                        .into(),
-                    ),
+                    "动态效果",
+                    btn("effects", ["跟随系统", "开启", "关闭"][self.cfg.motion].into()),
                 ))
-                .child(div().text_color(rgb(p.muted)).text_size(px(12.)).child(
-                    "仅在绘制时刷新。高刷模式会增加显卡负载，实际帧率取决于显示器和设备性能。",
+                .child(line(
+                    "扫描效果",
+                    btn("style", if self.cfg.simple_line { "简洁" } else { "光束" }.into()),
                 ))
+                .child(line(
+                    "声波可视化",
+                    btn("wave", if self.cfg.hide_wave { "关闭" } else { "开启" }.into()),
+                ))
+                .child(div().text_color(rgb(p.muted)).text_size(px(12.)).child(hint))
                 .child(line(
                     "扫描线",
                     btn(
@@ -650,7 +1014,7 @@ impl Studio {
                 .child(divider())
                 .child(btn("reset", "恢复默认设置".into()));
         } else {
-            body = body.child(heading(if self.decode {
+            body = body.child(heading(if decode {
                 "还原图像"
             } else {
                 "生成音频"
@@ -677,7 +1041,7 @@ impl Studio {
                 );
             }
             body = body.child(divider());
-            if self.decode {
+            if decode {
                 body = body.child(line(
                     "播放模式",
                     btn(
@@ -700,7 +1064,22 @@ impl Studio {
                                 row()
                                     .gap_2()
                                     .child(btn("quieter", "−".into()))
-                                    .child(format!("{}%", self.volume))
+                                    .child({
+                                        let t = self.fx.age(self.fx.volume, 0.25);
+                                        let a = (t * std::f32::consts::PI).sin();
+                                        div()
+                                            .relative()
+                                            .w(px(49.))
+                                            .text_center()
+                                            .font_family("Consolas")
+                                            .text_size(px(14. + a * 1.6))
+                                            .left(px(if self.fx.boundary {
+                                                a * 2. * (t * 18.).sin()
+                                            } else {
+                                                0.
+                                            }))
+                                            .child(format!("{}%", self.volume))
+                                    })
                                     .child(btn("louder", "＋".into())),
                             ),
                     );
@@ -725,7 +1104,9 @@ impl Studio {
                 body = body
                     .child(line(
                         "扫描方向",
-                        btn("scan", if m.rows { "逐行  ↓" } else { "逐列  →" }.into()),
+                        btn("scan", if m.rows { "逐行" } else { "逐列" }.into())
+                            .gap_2()
+                            .child(arrow(self.fx.arrow.position)),
                     ))
                     .child(line("每像素采样点", btn("spp", m.spp.to_string())))
                     .child(line("采样率", btn("rate", format!("{} Hz", m.rate))))
@@ -736,11 +1117,24 @@ impl Studio {
                             if self.advanced { "收起" } else { "展开" }.into(),
                         ),
                     ));
-                if self.advanced {
-                    body = body
-                        .child(line("最低频率", btn("low", format!("{} Hz", m.low))))
-                        .child(line("最高频率", btn("high", format!("{} Hz", m.high))))
-                        .child(line("FFT 点数", btn("fft", m.fft.to_string())));
+                let expand = self.fx.advanced.position;
+                if expand > 0.001 {
+                    body = body.child(
+                        col()
+                            .h(px(112. * expand))
+                            .gap_2()
+                            .overflow_hidden()
+                            .opacity(expand)
+                            .child(line("最低频率", btn("low", format!("{} Hz", m.low))))
+                            .child(
+                                line("最高频率", btn("high", format!("{} Hz", m.high)))
+                                    .opacity(((expand - 0.16) / 0.84).clamp(0., 1.)),
+                            )
+                            .child(
+                                line("FFT 点数", btn("fft", m.fft.to_string()))
+                                    .opacity(((expand - 0.32) / 0.68).clamp(0., 1.)),
+                            ),
+                    );
                 }
             }
             if m.w > 0 {
@@ -764,6 +1158,52 @@ impl Studio {
                 );
             }
         }
+        body
+    }
+    fn panel(&self, p: Colors, m: Meta, cx: &Context<Self>) -> Div {
+        let btn = |k, v: String| self.button(k, v, false, p, cx);
+        let drawer = self.fx.drawer.position.clamp(0., 1.);
+        let tab = self.fx.tab.position.clamp(0., 1.);
+        let mut layers = div().relative().flex_1().min_h_0().overflow_hidden();
+        let mut pages = [
+            (
+                false,
+                false,
+                (1. - drawer) * (1. - tab),
+                -12. * tab - 16. * drawer,
+                "encode-options",
+            ),
+            (
+                false,
+                true,
+                (1. - drawer) * tab,
+                12. * (1. - tab) - 16. * drawer,
+                "decode-options",
+            ),
+            (true, false, drawer, 16. * (1. - drawer), "preferences"),
+        ];
+        pages.sort_by_key(|(settings, decode, _, _, _)| {
+            *settings == self.settings && (*settings || *decode == self.decode)
+        });
+        for (settings, decode, opacity, offset, id) in pages {
+            if opacity <= 0.001 {
+                continue;
+            }
+            let active = settings == self.settings && (settings || decode == self.decode);
+            let page = div()
+                .id(id)
+                .absolute()
+                .top_0()
+                .left(px(offset))
+                .size_full()
+                .overflow_y_scroll()
+                .opacity(opacity)
+                .child(self.options(p, m, cx, settings, decode));
+            layers = layers.child(page);
+            if !active {
+                layers = layers.child(div().absolute().inset_0().occlude());
+            }
+        }
         let mut panel = col()
             .w(px(306.))
             .h_full()
@@ -771,14 +1211,7 @@ impl Studio {
             .border_l_1()
             .border_color(rgb(p.edge))
             .bg(rgb(p.panel))
-            .child(
-                div()
-                    .id("options")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(body),
-            );
+            .child(layers);
         let mut footer = col().p_5().gap_2().border_t_1().border_color(rgb(p.edge));
         if self.job.is_some() {
             footer = footer.child(
@@ -820,6 +1253,10 @@ impl Studio {
 
     fn workspace(&self, p: Colors, w: &Window, cx: &Context<Self>, m: Meta, progress: f32) -> Div {
         let full = w.is_fullscreen();
+        let f = &self.fx;
+        let zoom = f.zoom.position;
+        let pan = point(px(f.x.position), px(f.y.position));
+        let chrome = 1. - f.full.position;
         let btn = |key, label| self.button(key, label, false, p, cx);
         let mut view = col()
             .relative()
@@ -829,16 +1266,22 @@ impl Studio {
             .justify_center()
             .overflow_hidden()
             .bg(rgb(p.bg))
-            .on_scroll(cx.listener(|s, e: &ScrollEvent, w, cx| {
-                s.action(
-                    if e.delta.pixel_delta(px(16.)).y > px(0.) {
-                        "in"
-                    } else {
-                        "out"
-                    },
-                    w,
-                    cx,
-                )
+            .on_scroll(cx.listener(move |s, e: &ScrollEvent, w, cx| {
+                let before = s.zoom;
+                let factor = if e.delta.pixel_delta(px(16.)).y > px(0.) {
+                    1.25
+                } else {
+                    0.8
+                };
+                s.zoom = (before * factor).clamp(0.2, 12.);
+                let size = w.viewport_size();
+                let center = point(
+                    (size.width - px(if full { 0. } else { 306. })) * 0.5,
+                    size.height * 0.5 + px(if full { 0. } else { 8. }),
+                );
+                let offset = e.position - center - s.pan;
+                s.pan = s.pan + offset * (1. - s.zoom / before);
+                cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -847,72 +1290,144 @@ impl Studio {
                         s.reset_view();
                         cx.notify()
                     }
+                    s.fx.moved = None;
+                    s.fx.pan_speed = Point::default();
                     s.drag = Some(e.position)
                 }),
             )
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
-                    if let Some(prev) = s.drag.replace(e.position) {
-                        s.pan = s.pan + (e.position - prev);
+                    if let Some(prev) = s.drag {
+                        s.drag = Some(e.position);
+                        let now = Instant::now();
+                        let delta = e.position - prev;
+                        if let Some(last) = s.fx.moved {
+                            let dt = now.duration_since(last).as_secs_f32().max(0.005);
+                            s.fx.pan_speed = delta * (0.042 / dt).min(3.);
+                        }
+                        s.fx.moved = Some(now);
+                        s.pan = s.pan + delta;
                         cx.notify();
                     }
                 } else {
                     s.drag = None;
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.drag = None));
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if s.drag.take().is_some()
+                        && !s.fx.reduced
+                        && s.fx.moved.is_some_and(|t| t.elapsed().as_millis() < 55)
+                    {
+                        s.pan = s.pan + s.fx.pan_speed;
+                        cx.notify();
+                    }
+                }),
+            );
         let pic = if !self.gray && !self.decode {
             self.original.as_ref()
         } else {
             self.image.as_ref()
         };
-        if let Some(pic) = pic {
+        if let Some(pic) = pic.filter(|_| !cx.has_active_drag() || self.job.is_some()) {
             let size = w.viewport_size();
-            let avail_w = (f32::from(size.width) - if full { 0. } else { 354. }).max(1.);
-            let avail_h = (f32::from(size.height) - if full { 0. } else { 270. }).max(1.);
+            let avail_w = (f32::from(size.width) - 354. * chrome).max(1.);
+            let avail_h = (f32::from(size.height) - 270. * chrome).max(1.);
             let fit = (avail_w / m.w as f32).min(avail_h / m.h as f32);
-            let iw = px(m.w as f32 * fit * self.zoom);
-            let ih = px(m.h as f32 * fit * self.zoom);
+            let iw = px(m.w as f32 * fit * zoom);
+            let ih = px(m.h as f32 * fit * zoom);
             let mut picture = div()
                 .relative()
                 .flex_shrink_0()
                 .w(iw)
                 .h(ih)
-                .left(self.pan.x)
-                .top(self.pan.y)
-                .child(img(pic.clone()).size_full().object_fit(ObjectFit::Fill));
-            if self.decode && !self.cfg.hide_line && progress > 0. && progress < 1. {
-                let line = div().absolute().bg(rgb(0xf9c26d));
-                picture = picture.child(if m.rows {
-                    line.top(ih * progress).h(px(1.5)).w_full()
-                } else {
-                    line.left(iw * progress).w(px(1.5)).h_full()
-                });
+                .left(pan.x)
+                .top(pan.y)
+                .when(
+                    self.job.is_some() && !(self.cfg.simple_line || f.reduced),
+                    |d| d.overflow_hidden(),
+                );
+            let reveal = if self.decode { f.reveal.value } else { 1. };
+            let image = img(pic.clone())
+                .flex_shrink_0()
+                .w(iw)
+                .h(ih)
+                .object_fit(ObjectFit::Fill);
+            picture = picture.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .overflow_hidden()
+                    .w(if m.rows { iw } else { iw * reveal })
+                    .h(if m.rows { ih * reveal } else { ih })
+                    .child(image),
+            );
+            let position = if self.decode { reveal } else { progress };
+            if !self.cfg.hide_line
+                && self.job.is_some()
+                && !self.probing
+                && position > 0.
+                && position < 1.
+            {
+                picture = picture.child(beam(
+                    m.rows,
+                    position,
+                    self.cfg.simple_line || f.reduced,
+                    1.,
+                ));
+            }
+            if !self.decode && self.job.is_none() {
+                // Keep the control reachable when zooming past the canvas edges.
+                let right = ((iw - size.width + px(306. * chrome)) * 0.5 + pan.x).max(px(0.));
+                let top = ((ih - size.height + px(220. * chrome)) * 0.5 - pan.y).max(px(0.));
+                let near_exit = full
+                    && (size.width - iw) * 0.5 - pan.x < px(110.)
+                    && (size.height - ih) * 0.5 + pan.y < px(50.);
+                picture = picture.child(
+                    row()
+                        .id("clear-image")
+                        .absolute()
+                        .right(right + px(8.).min((iw - px(30.)) * 0.5))
+                        .top(
+                            top + if near_exit {
+                                px(54.)
+                            } else {
+                                px(8.).min((ih - px(30.)) * 0.5)
+                            },
+                        )
+                        .size(px(30.))
+                        .justify_center()
+                        .rounded_full()
+                        .shadow_sm()
+                        .border_1()
+                        .border_color(rgb(p.edge))
+                        .bg(rgb(p.panel).opacity(0.94))
+                        .text_color(rgb(p.text))
+                        .cursor_pointer()
+                        .hover(move |d| {
+                            d.bg(rgb(p.tint))
+                                .text_color(rgb(p.accent))
+                                .border_color(rgb(p.accent))
+                        })
+                        .child(window_glyph(WindowControlArea::Close, false))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|s, _, w, cx| s.action("clear-image", w, cx))),
+                );
             }
             view = view.child(picture);
         } else {
-            let mut disc = row().relative().size(px(144.)).justify_center();
-            for i in 0..8 {
-                let n = 144. - i as f32 * 10.;
-                disc = disc.child(
-                    div()
-                        .absolute()
-                        .size(px(n))
-                        .left(px((144. - n) * 0.5))
-                        .top(px((144. - n) * 0.5))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(rgb(if i == 0 || i == 7 { p.accent } else { p.edge })),
-                );
-            }
-            disc = disc.child(
-                row()
-                    .justify_center()
-                    .size(px(64.))
-                    .rounded_full()
-                    .bg(rgb(p.tint))
-                    .child(mark(p)),
-            );
+            let disc = row()
+                .id("record")
+                .justify_center()
+                .on_hover(cx.listener(|s, hovered: &bool, _, cx| {
+                    if *hovered && s.job.is_none() {
+                        s.fx.ripple = Some(Instant::now());
+                        cx.notify();
+                    }
+                }))
+                .child(self.record(p));
             let text = if self.job.is_some() {
                 if self.probing {
                     "正在检查文件"
@@ -926,25 +1441,68 @@ impl Studio {
             } else {
                 "拖入图片，生成声音"
             };
+            let mut captions = div().relative().mt_6().w_full().h(px(58.));
+            for decode in [false, true] {
+                let t = f.tab.position.clamp(0., 1.);
+                let opacity = if decode { t } else { 1. - t };
+                if opacity <= 0. {
+                    continue;
+                }
+                let title = if self.job.is_some() || self.meta.is_some() {
+                    text
+                } else if decode {
+                    "拖入 FLAC 音频"
+                } else {
+                    "拖入图片，生成声音"
+                };
+                captions = captions.child(
+                    col()
+                        .absolute()
+                        .w_full()
+                        .items_center()
+                        .opacity(opacity)
+                        .left(px(12. * (if decode { 1. } else { 0. } - t)))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(21.))
+                                .child(title),
+                        )
+                        .child(div().mt_2().text_color(rgb(p.muted)).child(if decode {
+                            "FLAC  ·  Photo in Voice"
+                        } else {
+                            "PNG    /    JPG    /    BMP    /    WebP"
+                        })),
+                );
+            }
             view = view
                 .child(disc)
-                .child(
-                    div()
-                        .mt_6()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(21.))
-                        .child(text),
-                )
-                .child(div().mt_2().text_color(rgb(p.muted)).child(if self.decode {
-                    "FLAC  ·  Photo in Voice"
-                } else {
-                    "PNG    /    JPG    /    BMP    /    WebP"
-                }))
+                .child(captions)
                 .when(self.job.is_none() && self.input.is_none(), |v| {
                     v.child(self.button("browse", "浏览文件", true, p, cx).mt_5())
                 });
         }
-        if full {
+        let sweep = f.age(f.sweep, 0.27);
+        if sweep < 1. && self.input.is_none() && !self.cfg.hide_line {
+            view = view.child(beam(
+                m.rows,
+                sweep,
+                false,
+                0.48 * (sweep * std::f32::consts::PI).sin(),
+            ));
+        }
+        if self.decode && f.spectrum_alpha > 0. {
+            view = view.child(spectrum(f, p));
+        }
+        if f.drawer.position > 0. && !full {
+            view = view.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgb(0x000000).opacity(0.045 * f.drawer.position)),
+            );
+        }
+        if full && chrome < 0.001 {
             return view.child(
                 div()
                     .absolute()
@@ -956,11 +1514,25 @@ impl Studio {
         let top = row()
             .justify_between()
             .px_5()
-            .h(px(64.))
+            .h(px(64. * chrome))
+            .opacity(chrome)
+            .overflow_hidden()
             .flex_shrink_0()
             .child(
                 row()
-                    .gap_2()
+                    .relative()
+                    .rounded_full()
+                    .bg(rgb(p.panel))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(f.pill.position * TAB_WIDTH))
+                            .top_0()
+                            .w(px(TAB_WIDTH))
+                            .h(px(32.))
+                            .rounded_full()
+                            .bg(rgb(p.tint)),
+                    )
                     .child(self.button("encode", "图片编码", !self.decode, p, cx))
                     .child(self.button("decode", "音频解码", self.decode, p, cx)),
             )
@@ -973,7 +1545,9 @@ impl Studio {
             });
         let tool = row()
             .justify_between()
-            .h(px(56.))
+            .h(px(56. * chrome))
+            .opacity(chrome)
+            .overflow_hidden()
             .px_5()
             .flex_shrink_0()
             .child(
@@ -994,7 +1568,13 @@ impl Studio {
                 row()
                     .gap_2()
                     .child(btn("out", "−"))
-                    .child(format!("{:.0}%", self.zoom * 100.))
+                    .child(
+                        div()
+                            .w(px(54.))
+                            .text_center()
+                            .font_family("Consolas")
+                            .child(format!("{:.0}%", zoom * 100.)),
+                    )
                     .child(btn("in", "＋"))
                     .child(btn("fit", "适应"))
                     .child(btn("full", "全屏")),
@@ -1018,7 +1598,13 @@ impl Render for Studio {
                 WindowAppearance::Dark | WindowAppearance::VibrantDark
             ),
         };
-        let p = Colors::new(dark);
+        if !w.is_window_active() || self.job.is_some() || w.is_fullscreen() {
+            self.tab_drag = None;
+        }
+        self.animate(w, cx, dark);
+        let f = &self.fx;
+        let p = Colors::palette(f.dark.position);
+        let chrome = 1. - f.full.position;
         let full = w.is_fullscreen();
         let mut m = self.meta.unwrap_or_default();
         if !self.decode {
@@ -1028,8 +1614,10 @@ impl Render for Studio {
                 ..self.cfg.meta
             };
         }
-        let progress = (self.done as f32 / m.count().max(1) as f32).min(1.);
-        let mut status = if self.paused {
+        let progress = f.progress.value;
+        let mut status = if f.pressure {
+            "可用内存偏低，等待恢复…".into()
+        } else if self.paused {
             "已暂停".to_string()
         } else {
             self.status.clone()
@@ -1039,6 +1627,7 @@ impl Render for Studio {
             && !self.paused
             && !self.error
             && self.done > 0
+            && progress > 0.
             && progress < 1.
         {
             let sec = self.start.elapsed().as_secs_f32().max(0.01);
@@ -1050,12 +1639,27 @@ impl Render for Studio {
         }
         col()
             .id("studio")
+            .relative()
+            .overflow_hidden()
             .size_full()
             .track_focus(&self.focus)
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
             .text_size(px(14.))
             .font_family("Microsoft YaHei UI")
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if let Some(drag) = &mut s.tab_drag {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        s.fx.pill.position = drag.position(e.position.x);
+                        s.fx.pill.velocity = 0.;
+                    } else {
+                        s.tab_drag = None;
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release_tab))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_tab))
             .on_drop(cx.listener(|s, files: &ExternalPaths, w, cx| {
                 if let Some(path) = files.paths().first() {
                     s.choose(path.clone(), w, cx);
@@ -1069,20 +1673,50 @@ impl Render for Studio {
                     _ => {}
                 },
             ))
-            .when(!full, |r| r.child(self.title(p, w, cx)))
+            .when(chrome > 0.001, |r| {
+                r.child(
+                    self.title(p, w, cx)
+                        .h(px(50. * chrome))
+                        .opacity(chrome)
+                        .overflow_hidden(),
+                )
+            })
             .child(
                 row()
                     .flex_1()
                     .min_h_0()
                     .child(self.workspace(p, w, cx, m, progress))
-                    .when(!full, |r| r.child(self.panel(p, m, cx))),
+                    .when(chrome > 0.001, |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(306. * chrome))
+                                .h_full()
+                                .overflow_hidden()
+                                .opacity(chrome)
+                                .child(
+                                    self.panel(p, m, cx)
+                                        .relative()
+                                        .left(px(16. * (1. - chrome))),
+                                ),
+                        )
+                    }),
             )
             .when(!full, |r| {
                 r.child(
                     div()
-                        .h(px(3.))
+                        .h(px(2.))
+                        .relative()
+                        .overflow_hidden()
                         .bg(rgb(p.edge))
-                        .child(div().h_full().w(relative(progress)).bg(rgb(p.button))),
+                        .child(div().h_full().w(relative(progress)).bg(rgb(if self.error {
+                            0xe45847
+                        } else {
+                            p.button
+                        })))
+                        .when(f.age(f.finished, 0.6) < 1. && !self.error, |d| {
+                            d.child(beam(false, f.age(f.finished, 0.6), false, 0.95))
+                        }),
                 )
                 .child(
                     row()
@@ -1092,12 +1726,15 @@ impl Render for Studio {
                         .bg(rgb(p.panel))
                         .text_size(px(13.))
                         .text_color(rgb(p.muted))
-                        .child(div().rounded_full().size(px(7.)).bg(rgb(if self.error {
-                            0xde6558
-                        } else {
-                            p.accent
-                        })))
-                        .child(div().flex_1().child(status))
+                        .child(self.indicator(p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(if self.error { 0xe45847 } else { p.muted }))
+                                .child(status),
+                        )
                         .when(self.settings_unsaved, |bar| {
                             bar.child(
                                 div()
@@ -1112,5 +1749,216 @@ impl Render for Studio {
                         )),
                 )
             })
+            .when(self.error && f.age(f.finished, 0.6) < 1., |r| {
+                r.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_2()
+                        .border_color(rgb(0xe45847).opacity(1. - f.age(f.finished, 0.6))),
+                )
+            })
     }
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn tab_drag_snaps_and_preserves_clicks() {
+    let drag = |origin, clicked_decode| TabDrag {
+        start: px(100.),
+        origin,
+        clicked_decode,
+        moved: false,
+    };
+    assert!(drag(0., true).release(px(101.)));
+    assert!(drag(0., false).release(px(150.)));
+    assert!(!drag(1., true).release(px(50.)));
+    assert!(!drag(0., false).release(px(138.)));
+    let mut d = drag(1., true);
+    assert_eq!(d.position(px(-80.)), 0.);
+    assert!(d.release(px(100.)));
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+#[ignore = "requires a Windows graphics session"]
+fn hidden_window_renders_pages() {
+    gpui_platform::application().run(|cx| {
+        let handle = cx.open_window(
+            WindowOptions {
+                show: false,
+                focus: false,
+                window_bounds: Some(WindowBounds::centered(None, size(px(880.), px(640.)), cx)),
+                ..Default::default()
+            },
+            |w, cx| cx.new(|cx| Studio::new(w, cx)),
+        );
+        cx.spawn(async move |cx| {
+            let handle = handle.await.unwrap();
+            // A hidden Win32 window starts with an unset client size until its first resize.
+            handle
+                .update(cx, |_, w, _| w.resize(size(px(900.), px(660.))))
+                .unwrap();
+            for _ in 0..100 {
+                if handle
+                    .update(cx, |_, w, _| w.viewport_size().width > px(0.))
+                    .unwrap()
+                {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+            }
+            cx.update(|cx| {
+                for key in ["advanced", "decode", "settings", "settings", "encode"] {
+                    handle
+                        .update(cx, |s, w, cx| {
+                            s.cfg.motion = 2;
+                            s.action(key, w, cx);
+                        })
+                        .unwrap();
+                    cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))
+                        .unwrap();
+                }
+                // Dispatch only to the hidden GPUI window. No OS pointer events.
+                for (start, end, expected) in [(60., 140., true), (140., 60., false)] {
+                    cx.update_window(handle.into(), |_, w, cx| {
+                        let button = MouseButton::Left;
+                        let position = point(px(start), px(82.));
+                        w.dispatch_event(
+                            MouseDownEvent {
+                                button,
+                                position,
+                                click_count: 1,
+                                ..Default::default()
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                        w.dispatch_event(
+                            MouseMoveEvent {
+                                pressed_button: Some(button),
+                                position: point(px(end), px(82.)),
+                                ..Default::default()
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                    })
+                    .unwrap();
+                    handle
+                        .update(cx, |s, _, _| {
+                            assert_ne!(s.decode, expected);
+                            assert_eq!(s.fx.pill.position > 0.5, expected);
+                        })
+                        .unwrap();
+                    cx.update_window(handle.into(), |_, w, cx| {
+                        w.dispatch_event(
+                            MouseUpEvent {
+                                button: MouseButton::Left,
+                                position: point(px(end), px(82.)),
+                                click_count: 1,
+                                ..Default::default()
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                        w.draw(cx).clear(cx);
+                    })
+                    .unwrap();
+                    handle
+                        .update(cx, |s, _, _| assert_eq!(s.decode, expected))
+                        .unwrap();
+                }
+                // Reuse a bounded preview for a real-world image size while changing scan order.
+                let meta = Meta {
+                    w: 6890,
+                    h: 4134,
+                    ..Default::default()
+                };
+                let (tw, th) = meta.thumb();
+                let preview = Arc::new(RenderImage::new([image::Frame::new(
+                    image::RgbaImage::new(tw as _, th as _),
+                )]));
+                handle
+                    .update(cx, |s, _, _| {
+                        s.input = Some("preview.png".into());
+                        s.meta = Some(meta);
+                        s.original = Some(preview.clone());
+                        // Hold the write queue so this test never overwrites portable preferences.
+                        s.saving = true;
+                    })
+                    .unwrap();
+                for _ in 0..24 {
+                    handle
+                        .update(cx, |s, w, cx| {
+                            let rows = s.cfg.meta.rows;
+                            s.action("scan", w, cx);
+                            assert_ne!(rows, s.cfg.meta.rows);
+                            assert!(s.job.is_none() && s.fx.sweep.is_none());
+                            assert!(Arc::ptr_eq(s.original.as_ref().unwrap(), &preview));
+                        })
+                        .unwrap();
+                    cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))
+                        .unwrap();
+                }
+                handle
+                    .update(cx, |s, _, _| {
+                        s.saving = false;
+                        s.cfg.hide_wave = false;
+                        s.cfg.mode = 0;
+                        s.decode = false;
+                        s.done = 1;
+                        s.job = Some(Job {
+                            latest: Default::default(),
+                            sender: std::sync::mpsc::channel().0,
+                        });
+                        s.fx.bands[7][7] = 255;
+                    })
+                    .unwrap();
+                handle.update(cx, |_, _, cx| cx.notify()).unwrap();
+                cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))
+                    .unwrap();
+                handle
+                    .update(cx, |s, _, cx| {
+                        assert_eq!(s.fx.spectrum_alpha, 0.);
+                        s.decode = true;
+                        s.image = Some(preview.clone());
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))
+                    .unwrap();
+                handle
+                    .update(cx, |s, _, _| {
+                        assert_eq!(s.fx.spectrum_alpha, 1.);
+                        assert_eq!(s.fx.level[7][7], 1.);
+                        s.job = None;
+                    })
+                    .unwrap();
+                handle
+                    .update(cx, |s, w, cx| {
+                        s.decode = false;
+                        s.output = Some("preview.flac".into());
+                        s.zoom = 2.;
+                        s.pan = point(px(15.), px(24.));
+                        s.gray = true;
+                        s.action("clear-image", w, cx);
+                        assert!(s.input.is_none() && s.output.is_none() && s.meta.is_none());
+                        assert!(s.original.is_none() && s.image.is_none());
+                        assert!(!s.dialog_open && !s.gray && !s.decode && !s.error);
+                        assert_eq!(s.status, "就绪");
+                        assert_eq!(s.done, 0);
+                        assert_eq!(s.zoom, 1.);
+                        assert_eq!(s.pan, Point::default());
+                    })
+                    .unwrap();
+                cx.update_window(handle.into(), |_, w, cx| w.draw(cx).clear(cx))
+                    .unwrap();
+                cx.quit();
+            });
+        })
+        .detach();
+    });
 }

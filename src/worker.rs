@@ -76,6 +76,7 @@ impl Control {
         }
         self.pressure.store(true, Relaxed);
         Update {
+            pressure: true,
             note: "可用内存偏低，已暂停，等待内存恢复…".into(),
             ..Default::default()
         }
@@ -200,9 +201,11 @@ impl Task {
                     if let Some(prev) = guard.take() {
                         if u.meta.is_none() {
                             u.meta = prev.meta;
+                            u.done = prev.done;
                         }
                         if u.pixels.is_empty() {
                             u.pixels = prev.pixels;
+                            u.picture_done = prev.picture_done;
                         }
                         if end && !u.error {
                             u.done = prev.done;

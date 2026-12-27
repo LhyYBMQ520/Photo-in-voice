@@ -21,6 +21,9 @@ fn request(path: &Path, out: Option<&Path>, rows: bool) -> Request {
     }
 }
 fn run(req: Request, cancel: bool) -> (Update, Option<Meta>) {
+    observe(req, cancel, |_| {})
+}
+fn observe(req: Request, cancel: bool, mut inspect: impl FnMut(&Update)) -> (Update, Option<Meta>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_piv"))
         .env("PIV_ISOLATED_TASK", "1")
         .stdin(Stdio::piped())
@@ -36,6 +39,7 @@ fn run(req: Request, cancel: bool) -> (Update, Option<Meta>) {
     let mut meta = None;
     let last = loop {
         let event = Update::read(&mut data).unwrap();
+        inspect(&event);
         if event.end {
             break event;
         }
@@ -76,6 +80,50 @@ fn round_trip() {
             / img.len() as f64;
         assert!(mae < 10., "{mae}");
         assert!(run(request(&src, Some(&audio), rows), false).0.error);
+    }
+}
+#[test]
+fn preview_rates_preserve_output_and_finish_reveal() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("image.png");
+    image::GrayImage::from_fn(91, 45, |x, y| image::Luma([(x + y) as u8]))
+        .save(&src)
+        .unwrap();
+    let mut reference = None;
+    for fps in [30, 60, 120] {
+        let audio = dir.path().join(format!("{fps}.flac"));
+        let png = dir.path().join(format!("{fps}.png"));
+        let mut r = request(&src, Some(&audio), false);
+        r.settings.fast_gpu = fps == 120;
+        r.settings.standard_fps = fps == 60;
+        r.settings.hide_wave = fps == 60;
+        assert_eq!(r.settings.fps(), fps);
+        let mut saw_bands = false;
+        let (result, _) = observe(r, false, |u| saw_bands |= u.bands != EMPTY_SPECTRUM);
+        assert!(!result.error, "{}", result.note);
+        assert!(!saw_bands, "encoding should skip spectrum analysis");
+        let mut r = request(&audio, Some(&png), false);
+        r.settings.mode = 0;
+        r.settings.mute = true;
+        r.settings.hide_wave = fps == 60;
+        saw_bands = false;
+        r.settings.fast_gpu = fps == 120;
+        r.settings.standard_fps = fps == 60;
+        let mut last = Vec::new();
+        let (result, _) = observe(r, false, |u| {
+            saw_bands |= u.bands != EMPTY_SPECTRUM;
+            if !u.pixels.is_empty() {
+                assert_eq!(u.picture_done, u.done);
+                if u.picture_done == 91 * 45 {
+                    last.clone_from(&u.pixels);
+                }
+            }
+        });
+        assert!(!result.error, "{}", result.note);
+        assert_eq!(saw_bands, fps != 60);
+        assert_eq!(last, image::open(&png).unwrap().to_luma8().into_raw());
+        let output = (std::fs::read(audio).unwrap(), std::fs::read(png).unwrap());
+        assert!(reference.get_or_insert_with(|| output.clone()) == &output);
     }
 }
 #[test]
