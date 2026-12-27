@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 512 512">
+  <title>Photo in Voice · 金唱片</title>
+  <defs>
+    <linearGradient id="gold" x1="0" y1=".6" x2="1" y2=".4">
+      <stop stop-color="#c78823"/><stop offset=".16" stop-color="#f1be54"/>
+      <stop offset=".38" stop-color="#ffdf79"/><stop offset=".49" stop-color="#fff2a6"/>
+      <stop offset=".62" stop-color="#ffdc70"/><stop offset=".86" stop-color="#e4a438"/>
+      <stop offset="1" stop-color="#bd761c"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".55" y2="1">
+      <stop stop-color="#ffec91"/><stop offset=".27" stop-color="#fff8c3"/>
+      <stop offset=".5" stop-color="#c08422"/><stop offset=".76" stop-color="#ffe37c"/>
+      <stop offset="1" stop-color="#ae6812"/>
+    </linearGradient>
+    <linearGradient id="label" x1=".12" y1=".12" x2=".86" y2=".88">
+      <stop stop-color="#c7851b"/><stop offset=".37" stop-color="#f7bb36"/>
+      <stop offset=".75" stop-color="#ffe580"/><stop offset="1" stop-color="#d18b20"/>
+    </linearGradient>
+    <g id="groove" fill="none" stroke="#773f02" stroke-width="1" opacity=".14">
+      <circle cx="256" cy="256" r="222"/><circle cx="256" cy="256" r="217"/>
+      <circle cx="256" cy="256" r="212"/><circle cx="256" cy="256" r="207"/>
+    </g>
+    <g id="etch" fill="none" stroke-linejoin="round" stroke-linecap="round">
+      <!-- Stylus and turntable -->
+      <g transform="translate(151 154)">
+        <circle r="53"/><circle r="39" stroke-width="2.5" stroke-dasharray="72 15 39 20 65 34"/>
+        <circle r="10"/>
+        <path d="M54 -26v36l-16 19"/><rect x="48" y="-29" width="12" height="18" rx="3" fill="currentColor" stroke="none"/>
+      </g>
+      <!-- Audio and scan signal -->
+      <path d="M255 125h9l6 -14 8 33 9 -49 9 59 9 -46 7 24 6 -7h9l5 -13 8 28 9 -38 9 40 7 -17h13"/>
+      <path d="M292 170l15 12 12 -23 24 23 12 -23 24 23 10 -19" stroke-width="4"/>
+      <!-- Raster and image -->
+      <path d="M358 217h53v44h-73v-44h20v44m-10 -44v44" stroke-width="4"/>
+      <rect x="338" y="275" width="73" height="57" rx="3"/>
+      <circle cx="374.5" cy="303.5" r="18"/>
+      <!-- Edge-on view -->
+      <path d="M78 259h102m-6 -14v13m-51 14h39" stroke-width="5"/>
+      <!-- Pulsar map -->
+      <g transform="translate(163 354)" stroke-width="4">
+        <path d="M0 0l-72 7m72 -7l-59 -29m59 29l-20 -63m20 63l9 -44m-9 44l41 -48m-41 48l63 -17m-63 17h172m-172 0l94 29m-94 -29l57 81m-57 -81l15 48m-15 -48l-11 62m11 -62l-36 27"/>
+        <path d="M-46 -27l-4 8m76 -16l7 6m11 84l-8 5m40 -42l-3 9m39 -32v10m9 -9v8m16 -8v8" stroke-width="2.5"/>
+        <circle r="5" fill="currentColor"/>
+      </g>
+      <!-- Hydrogen transition -->
+      <path d="M315 399h34m-46 -19v13m58 -13v13" stroke-width="4"/>
+      <circle cx="303" cy="399" r="12" stroke-width="4"/><circle cx="361" cy="399" r="12" stroke-width="4"/>
+    </g>
+  </defs>
+  <circle cx="256" cy="257" r="242" fill="#83490f"/>
+  <circle cx="256" cy="254" r="240" fill="url(#rim)"/>
+  <circle cx="256" cy="256" r="234" fill="url(#gold)" stroke="#985508" stroke-width="2"/>
+  <g fill="#fffacb" opacity=".26">
+    <path d="M256 256L73 111A233 233 0 0 1 136 56Z M256 256L439 401A233 233 0 0 1 376 456Z"/>
+    <path d="M256 256L393 68A233 233 0 0 1 429 100Z M256 256L119 444A233 233 0 0 1 83 412Z"/>
+  </g>
+  <use xlink:href="#groove"/>
+  <circle cx="256" cy="256" r="228" fill="none" stroke="#fff3a8" stroke-width="2"/>
+  <circle cx="256" cy="256" r="65" fill="url(#label)" stroke="#a56917" stroke-width="3"/>
+  <circle cx="256" cy="256" r="59" fill="none" stroke="#fff6aa" stroke-width="2"/>
+  <circle cx="256" cy="256" r="26" fill="none" stroke="#b17415" stroke-width="2"/>
+  <circle cx="256" cy="256" r="14" fill="#271903" stroke="#fff1a3" stroke-width="3"/>
+  <use xlink:href="#etch" stroke="#fff7b6" color="#fff7b6" stroke-width="5.5" y="1.6" opacity=".8"/>
+  <use xlink:href="#etch" stroke="#603909" color="#603909" stroke-width="5.5"/>
+</svg>
+

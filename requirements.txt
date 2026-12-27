@@ -1,5 +1,0 @@
-numpy
-Pillow
-pygame
-soundfile
-mutagen
